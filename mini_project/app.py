@@ -1,25 +1,22 @@
-import streamlit as st
-import pandas as pd
-import os
-from pathlib import Path
+from __future__ import annotations
+
 import json
+import os
+import re
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
 from groq import Groq
 
 # ==========================================
 # 1. APPLICATION CONFIGURATION
 # ==========================================
 
-st.set_page_config(
-    page_title="Cricket Player Stats Analyst",
-    page_icon="🏏",
-    layout="wide"
-)
-
-# Project directory
 BASE_DIR = Path(__file__).resolve().parent
 DATA_PATH = BASE_DIR / "data" / "player_stats.csv"
+MODEL = "openai/gpt-oss-20b"
 
-# Required CSV columns
 REQUIRED_COLUMNS = [
     "player",
     "team",
@@ -28,250 +25,256 @@ REQUIRED_COLUMNS = [
     "runs",
     "strike_rate",
     "wickets",
-    "economy"
+    "economy",
 ]
 
-# ==========================================
-# 2. APPLICATION HEADER
-# ==========================================
-
-st.title("🏏 Cricket Player Stats Analyst")
-
-st.write(
-    "Analyze cricket players, compare performances "
-    "and generate AI-powered cricket insights."
-)
-
-st.caption("Statistics are based on the uploaded dataset.")
-
-st.divider()
-
-# ==========================================
-# 3. CSV UPLOAD AND DATA LOADING
-# ==========================================
-
-st.sidebar.header("📂 Dataset")
-
-uploaded_file = st.sidebar.file_uploader(
-    "Upload Cricket CSV",
-    type=["csv"]
-)
-
-use_sample_data = st.sidebar.checkbox(
-    "Load project dataset automatically",
-    value=True
-)
-
-@st.cache_data
-def load_data(file):
-    return pd.read_csv(file)
-
-# Select dataset
-df = None
-
-try:
-    if uploaded_file is not None:
-        df = load_data(uploaded_file)
-
-    elif use_sample_data and DATA_PATH.exists():
-        df = load_data(DATA_PATH)
-
-    else:
-        st.info("Please upload your cricket statistics CSV.")
-        st.stop()
-
-except Exception as e:
-    st.error(f"Unable to read CSV file: {e}")
-    st.stop()
-
-
-# ==========================================
-# 4. DATASET VALIDATION
-# ==========================================
-
-missing_columns = [
-    col for col in REQUIRED_COLUMNS
-    if col not in df.columns
-]
-
-if missing_columns:
-    st.error(
-        f"Missing required columns: {missing_columns}"
-    )
-    st.stop()
-
-if df.empty:
-    st.error("The uploaded CSV contains no records.")
-    st.stop()
-
-# Remove rows without player names
-df = df.dropna(subset=["player"]).copy()
-
-# Convert numeric columns safely
-numeric_columns = [
+NUMERIC_COLUMNS = [
     "matches",
     "runs",
     "strike_rate",
     "wickets",
-    "economy"
+    "economy",
 ]
 
-for col in numeric_columns:
-    df[col] = pd.to_numeric(
-        df[col],
-        errors="coerce"
-    )
-
-# Remove records with invalid essential values
-df = df.dropna(
-    subset=["matches", "runs", "strike_rate",
-            "wickets", "economy"]
-)
-
-if df.empty:
-    st.error("No valid cricket records found.")
-    st.stop()
-
-# Clean text columns
-for col in ["player", "team", "format"]:
-    df[col] = df[col].astype(str).str.strip()
-
-df = df[
-    (df["player"] != "") &
-    (df["team"] != "") &
-    (df["format"] != "")
-].copy()
-
-if df.empty:
-    st.error("No valid player records found.")
-    st.stop()
-
-# Standardize T20I display as T20
-df["format"] = df["format"].replace({
-    "T20I": "T20",
+FORMAT_MAP = {
     "t20i": "T20",
     "t20": "T20",
     "odi": "ODI",
-    "test": "Test"
-})
+    "test": "Test",
+}
+
+ALLOWED_SORT_COLUMNS = ["runs", "wickets", "strike_rate", "economy"]
+
+
+def get_groq_api_key() -> str:
+    """Read GROQ_API_KEY safely from st.secrets or environment variables."""
+    api_key = ""
+    try:
+        api_key = st.secrets.get("GROQ_API_KEY", "")
+    except Exception:
+        api_key = ""
+
+    if not api_key:
+        api_key = os.getenv("GROQ_API_KEY", "")
+
+    return str(api_key).strip()
+
 
 # ==========================================
-# 5. DATASET STATUS AND PREVIEW
+# 2. DATASET VALIDATION & CLEANING
 # ==========================================
 
-st.success("Cricket dataset loaded successfully!")
+def standardize_format(value: object) -> str | None:
+    """Normalize format strings (e.g. T20I -> T20, odi -> ODI)."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return FORMAT_MAP.get(text.lower(), text)
 
-if uploaded_file is None:
-    st.caption("Data source: Local project CSV")
 
-st.subheader("📊 Dataset Overview")
+def validate_cricket_dataframe(raw_df: pd.DataFrame) -> tuple[bool, str, pd.DataFrame]:
+    """Validate uploaded CSV DataFrame columns, types, and non-empty records."""
+    if raw_df is None or raw_df.empty:
+        return False, "The uploaded CSV contains no records.", pd.DataFrame()
 
-col1, col2, col3 = st.columns(3)
+    df = raw_df.copy()
+    df.columns = [str(col).strip() for col in df.columns]
 
-with col1:
-    st.metric("Total Records", len(df))
+    missing_columns = [col for col in REQUIRED_COLUMNS if col not in df.columns]
+    if missing_columns:
+        return False, f"Missing required columns: {missing_columns}", pd.DataFrame()
 
-with col2:
-    st.metric("Total Players", df["player"].nunique())
+    df = df.dropna(subset=["player"]).copy()
 
-with col3:
-    st.metric("Formats Available", df["format"].nunique())
+    for col in NUMERIC_COLUMNS:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
-st.subheader("Cricket Player Records")
+    df = df.dropna(subset=NUMERIC_COLUMNS).copy()
+    if df.empty:
+        return False, "No valid cricket records found.", pd.DataFrame()
 
-st.dataframe(
-    df,
-    use_container_width=True,
-    hide_index=True
-)
+    for col in ["player", "team", "format"]:
+        df[col] = df[col].astype(str).str.strip()
 
-st.divider()
+    df = df[
+        (df["player"] != "")
+        & (df["team"] != "")
+        & (df["format"] != "")
+    ].copy()
 
-# ==========================================
-# 6. BASIC PANDAS ANALYSIS
-# ==========================================
+    if df.empty:
+        return False, "No valid player records found.", pd.DataFrame()
 
-st.subheader("📈 Basic Cricket Analysis")
+    df["format"] = df["format"].apply(lambda val: standardize_format(val) or val)
+    return True, "", df
 
-# Runs per match proxy
-df["runs_per_match_proxy"] = (
-    df["runs"] / df["matches"].replace(0, pd.NA)
-)
-
-# Format-wise batting leaderboard
-format_choice = st.selectbox(
-    "Select Cricket Format",
-    sorted(df["format"].unique())
-)
-
-leaderboard = df[
-    df["format"] == format_choice
-].sort_values(
-    by="runs",
-    ascending=False
-)
-
-st.write(f"### {format_choice} Batting Leaderboard")
-
-st.dataframe(
-    leaderboard[
-        ["player", "team", "matches",
-         "runs", "strike_rate",
-         "runs_per_match_proxy"]
-    ],
-    use_container_width=True,
-    hide_index=True
-)
-
-st.caption(
-    "Runs per match is a simple performance proxy, "
-    "not an official batting average."
-)
 
 # ==========================================
-# 7. GROQ API CONFIGURATION
+# 3. JSON PARSING & AMBIGUITY GUARDRAILS
 # ==========================================
 
-st.divider()
-st.header("🤖 AI Cricket Assistant")
+def parse_llm_json(raw_text: str) -> dict:
+    """Parse JSON safely, stripping optional markdown code fences."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValueError("Empty response from AI model.")
 
-api_key = st.secrets.get(
-    "GROQ_API_KEY",
-    os.getenv("GROQ_API_KEY")
-)
+    cleaned = raw_text.strip()
+    fence_match = re.match(
+        r"^```(?:json)?\s*(.*?)\s*```$",
+        cleaned,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
 
-if not api_key:
-    st.warning("Groq API key not found. Configure your secrets.")
-    st.stop()
+    if not cleaned.startswith("{"):
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
 
-client = Groq(api_key=api_key)
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected a JSON object from AI query parser.")
+    return parsed
 
-MODEL = "openai/gpt-oss-20b"
 
-st.success("Groq AI connected successfully!")
+def coerce_number(value: object) -> float | None:
+    """Convert numeric values or numeric strings safely, rejecting booleans."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            return float(stripped)
+        except ValueError:
+            return None
+    return None
+
+
+def coerce_top_n(value: object, default: int = 10) -> int:
+    """Validate top_n as an integer in [1, 20], rejecting booleans."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if 1 <= value <= 20 else default
+    if isinstance(value, float) and value.is_integer():
+        int_val = int(value)
+        return int_val if 1 <= int_val <= 20 else default
+    if isinstance(value, str) and value.strip().isdigit():
+        int_val = int(value.strip())
+        return int_val if 1 <= int_val <= 20 else default
+    return default
+
+
+def detect_ambiguous_question(question: str) -> str | None:
+    """Detect overly broad or underspecified queries before hitting the LLM."""
+    text = re.sub(r"[^a-z0-9\s]", " ", question.lower()).strip()
+    tokens = set(text.split())
+    if not tokens:
+        return "Please enter a cricket statistics question."
+
+    has_format = bool(tokens & {"t20", "t20i", "t20s", "odi", "odis", "test", "tests"})
+    has_metric = bool(
+        tokens
+        & {
+            "run",
+            "runs",
+            "scorer",
+            "scorers",
+            "batsman",
+            "batsmen",
+            "batter",
+            "batters",
+            "batting",
+            "wicket",
+            "wickets",
+            "bowler",
+            "bowlers",
+            "bowling",
+            "economy",
+            "strike",
+        }
+    )
+    has_numeric = bool(re.search(r"\d", text))
+
+    broad_phrases = ("tell me about cricket", "what is cricket", "about cricket")
+    if any(phrase in text for phrase in broad_phrases) and not has_metric and not has_format:
+        return (
+            "Your question is too broad for this dataset tool. "
+            "Please ask about player statistics in the uploaded CSV "
+            "(for example, specify a format such as T20, ODI, or Test and a metric "
+            "such as runs, wickets, strike rate, or economy)."
+        )
+
+    if ("best player" in text or "top player" in text) and not has_format and not has_metric:
+        return (
+            "Please clarify which cricket format (T20, ODI, or Test) and "
+            "performance metric (runs, wickets, strike_rate, or economy) you want to evaluate."
+        )
+
+    if ("best bowler" in text or "best batsman" in text or "best batter" in text) and not has_format and not has_numeric:
+        return (
+            "Please specify a cricket format (T20, ODI, or Test) so I can rank "
+            "players accurately from the dataset."
+        )
+
+    return None
+
+
+def normalize_filters(filters: dict) -> dict:
+    """Sanitize extracted JSON filters for safe Pandas execution."""
+    raw_format = filters.get("format")
+    norm_format = standardize_format(raw_format)
+    if norm_format not in {"T20", "ODI", "Test"}:
+        norm_format = None
+
+    sort_by = filters.get("sort_by")
+    if sort_by not in ALLOWED_SORT_COLUMNS:
+        sort_by = "runs"
+
+    order = filters.get("order")
+    if order not in {"ascending", "descending"}:
+        order = "descending"
+
+    player = filters.get("player")
+    player_str = str(player).strip() if isinstance(player, str) and player.strip() else None
+
+    team = filters.get("team")
+    team_str = str(team).strip() if isinstance(team, str) and team.strip() else None
+
+    return {
+        "format": norm_format,
+        "min_runs": coerce_number(filters.get("min_runs")),
+        "min_wickets": coerce_number(filters.get("min_wickets")),
+        "max_economy": coerce_number(filters.get("max_economy")),
+        "min_economy": coerce_number(filters.get("min_economy")),
+        "sort_by": sort_by,
+        "order": order,
+        "top_n": coerce_top_n(filters.get("top_n"), default=10),
+        "player": player_str,
+        "team": team_str,
+        "needs_clarification": bool(filters.get("needs_clarification", False)),
+        "clarification_message": (
+            str(filters.get("clarification_message")).strip()
+            if filters.get("clarification_message")
+            else None
+        ),
+    }
+
 
 # ==========================================
-# 8. AI QUESTION INPUT
+# 4. AI QUESTION TO JSON & PANDAS FILTERING
 # ==========================================
 
-st.subheader("Ask Cricket Questions")
-
-user_question = st.text_input(
-    "Enter your cricket statistics question",
-    placeholder="Example: Find the best T20 bowler with economy under 7"
-)
-
-ask_button = st.button(
-    "🔍 Analyze Question",
-    type="primary"
-)
-
-# ==========================================
-# 9. AI QUESTION TO JSON CONVERSION
-# ==========================================
-
-def extract_filters(question):
-
+def extract_filters(client: Groq, question: str) -> dict:
+    """Use Groq to convert a natural-language cricket query into JSON filters."""
     prompt = f"""
 You are a cricket statistics query parser.
 
@@ -279,120 +282,88 @@ Convert the user's question into JSON.
 
 Allowed JSON keys:
 format, min_runs, min_wickets, max_economy,
-min_economy, sort_by, order, top_n, player, team.
+min_economy, sort_by, order, top_n, player, team,
+needs_clarification, clarification_message.
 
 Rules:
-1. format must be T20, ODI, Test or null.
+1. format must be T20, ODI, Test or null (convert T20I to T20).
 2. sort_by must be runs, wickets, strike_rate or economy.
 3. order must be ascending or descending.
-4. top_n must be between 1 and 20.
+4. top_n must be an integer between 1 and 20.
 5. For best batsman, sort by runs descending.
 6. For best bowler, sort by wickets descending.
 7. For economy under 7, use max_economy = 7.
-8. Use null for unspecified filters.
-9. Return only valid JSON.
+8. Identify format, metric, sorting order, and numerical constraints separately. Do not assume unsupported criteria; use null for unspecified filters.
+9. If the question is too broad or ambiguous (e.g., missing both format and performance metric, or unrelated to dataset statistics), set needs_clarification to true and provide a brief clarification_message; otherwise set needs_clarification to false and clarification_message to null.
+10. Return only raw valid JSON without markdown code fences.
 
 User question: {question}
 """
 
     response = client.chat.completions.create(
         model=MODEL,
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
+        messages=[{"role": "user", "content": prompt}],
         response_format={"type": "json_object"},
-        temperature=0
+        temperature=0,
     )
 
-    return json.loads(
-        response.choices[0].message.content
-    )
+    parsed = parse_llm_json(response.choices[0].message.content)
+    return normalize_filters(parsed)
 
-# ==========================================
-# 10. PANDAS FILTERING
-# ==========================================
 
-def filter_players(data, filters):
-
+def filter_players(data: pd.DataFrame, filters: dict) -> pd.DataFrame:
+    """Filter and sort cricket records deterministically using Pandas."""
+    norm = normalize_filters(filters)
     result = data.copy()
 
-    if filters.get("format"):
+    if norm["format"]:
         result = result[
-            result["format"].str.lower()
-            == filters["format"].lower()
+            result["format"].str.lower() == norm["format"].lower()
         ]
 
-    if filters.get("min_runs") is not None:
-        result = result[
-            result["runs"] >= filters["min_runs"]
-        ]
+    if norm["min_runs"] is not None:
+        result = result[result["runs"] >= norm["min_runs"]]
 
-    if filters.get("min_wickets") is not None:
-        result = result[
-            result["wickets"] >= filters["min_wickets"]
-        ]
+    if norm["min_wickets"] is not None:
+        result = result[result["wickets"] >= norm["min_wickets"]]
 
-    if filters.get("max_economy") is not None:
-        result = result[
-            result["economy"] <= filters["max_economy"]
-        ]
+    if norm["max_economy"] is not None:
+        result = result[result["economy"] <= norm["max_economy"]]
 
-    if filters.get("min_economy") is not None:
-        result = result[
-            result["economy"] >= filters["min_economy"]
-        ]
+    if norm["min_economy"] is not None:
+        result = result[result["economy"] >= norm["min_economy"]]
 
-    if filters.get("player"):
+    if norm["player"]:
         result = result[
             result["player"].str.contains(
-                filters["player"],
+                norm["player"],
                 case=False,
-                na=False
+                na=False,
+                regex=False,
             )
         ]
 
-    if filters.get("team"):
+    if norm["team"]:
         result = result[
             result["team"].str.contains(
-                filters["team"],
+                norm["team"],
                 case=False,
-                na=False
+                na=False,
+                regex=False,
             )
         ]
 
-    sort_by = filters.get("sort_by", "runs")
-    order = filters.get("order", "descending")
-
-    if sort_by not in [
-        "runs", "wickets", "strike_rate", "economy"
-    ]:
-        sort_by = "runs"
-
     result = result.sort_values(
-        by=sort_by,
-        ascending=(order == "ascending")
+        by=norm["sort_by"],
+        ascending=(norm["order"] == "ascending"),
     )
 
-    top_n = filters.get("top_n", 10)
+    return result.head(norm["top_n"])
 
-    if not isinstance(top_n, int) or not 1 <= top_n <= 20:
-        top_n = 10
 
-    return result.head(top_n)
-
-# ==========================================
-# 11. GROQ FINAL ANSWER
-# ==========================================
-
-def generate_answer(question, filters, results):
-
-    records = results[
-        ["player", "team", "format", "matches",
-         "runs", "strike_rate", "wickets", "economy"]
-    ].to_dict(orient="records")
+def generate_answer(client: Groq, question: str, filters: dict, results: pd.DataFrame) -> str:
+    """Generate a grounded AI explanation strictly from filtered CSV records."""
+    records = results[REQUIRED_COLUMNS].to_dict(orient="records")
 
     prompt = f"""
 You are a cricket statistics analyst.
@@ -420,168 +391,253 @@ Rules:
 
     response = client.chat.completions.create(
         model=MODEL,
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
-        temperature=0.2
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.2,
     )
 
     return response.choices[0].message.content
 
+
 # ==========================================
-# 12. EXECUTE AI ANALYSIS
+# 5. TEAM STATISTICS CALCULATION
 # ==========================================
 
-if ask_button:
+def get_team_summary(data: pd.DataFrame, team: str, match_format: str) -> dict | None:
+    """Calculate deterministic team summary metrics for a given format."""
+    team_data = data[
+        (data["team"] == team) & (data["format"] == match_format)
+    ].copy()
 
-    if not user_question.strip():
-        st.warning("Please enter a question.")
+    if team_data.empty:
+        return None
 
+    summary = {
+        "team": team,
+        "format": match_format,
+        "players_available": int(len(team_data)),
+        "total_player_runs": int(team_data["runs"].sum()),
+        "total_player_wickets": int(team_data["wickets"].sum()),
+        "average_player_strike_rate": round(float(team_data["strike_rate"].mean()), 2),
+        "average_player_economy": round(float(team_data["economy"].mean()), 2),
+    }
+
+    top_batter = team_data.loc[team_data["runs"].idxmax()]
+    summary["top_batter"] = {
+        "player": top_batter["player"],
+        "runs": int(top_batter["runs"]),
+        "strike_rate": float(top_batter["strike_rate"]),
+    }
+
+    bowling_data = team_data[team_data["wickets"] > 0]
+    if not bowling_data.empty:
+        top_bowler = bowling_data.loc[bowling_data["wickets"].idxmax()]
+        summary["top_bowler"] = {
+            "player": top_bowler["player"],
+            "wickets": int(top_bowler["wickets"]),
+            "economy": float(top_bowler["economy"]),
+        }
     else:
-        try:
-            with st.spinner("Understanding your question..."):
+        summary["top_bowler"] = None
 
-                filters = extract_filters(user_question)
+    return summary
 
-            st.subheader("Extracted JSON Filters")
-            st.json(filters)
-
-            with st.spinner("Filtering cricket records..."):
-
-                results = filter_players(df, filters)
-
-            if results.empty:
-                st.warning("No matching players found.")
-
-            else:
-                st.subheader("Filtered Player Results")
-
-                st.dataframe(
-                    results,
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                with st.spinner("Generating AI analysis..."):
-
-                    answer = generate_answer(
-                        user_question,
-                        filters,
-                        results
-                    )
-
-                st.subheader("🏏 AI Analysis")
-                st.write(answer)
-
-                st.caption(
-                    "Data as per uploaded file – "
-                    "synthetic demonstration dataset."
-                )
-
-        except Exception as e:
-            st.error(f"AI analysis failed: {e}")
 
 # ==========================================
-# 13. PLAYER COMPARISON
+# 6. STREAMLIT USER INTERFACE
 # ==========================================
 
-st.divider()
+@st.cache_data
+def load_data(file) -> pd.DataFrame:
+    """Load CSV data into a Pandas DataFrame."""
+    return pd.read_csv(file)
 
-st.header("⚔️ Player Comparison")
 
-st.write(
-    "Compare the performance of two cricket players "
-    "in the same format."
-)
-
-players = sorted(df["player"].unique())
-
-col1, col2 = st.columns(2)
-
-with col1:
-    player1 = st.selectbox(
-        "Select First Player",
-        players,
-        key="player1"
+def main() -> None:
+    st.set_page_config(
+        page_title="Cricket Player Stats Analyst",
+        page_icon="🏏",
+        layout="wide",
     )
 
-with col2:
-    player2 = st.selectbox(
-        "Select Second Player",
-        players,
-        index=1 if len(players) > 1 else 0,
-        key="player2"
+    st.title("🏏 Cricket Player Stats Analyst")
+    st.write(
+        "Analyze cricket players, compare performances "
+        "and generate AI-powered cricket insights."
     )
+    st.caption("Statistics are based on the uploaded dataset.")
+    st.divider()
 
-comparison_format = st.selectbox(
-    "Select Format",
-    sorted(df["format"].unique()),
-    key="comparison_format"
-)
+    # CSV Upload and Data Loading
+    st.sidebar.header("📂 Dataset")
+    uploaded_file = st.sidebar.file_uploader("Upload Cricket CSV", type=["csv"])
+    use_sample_data = st.sidebar.checkbox("Load project dataset automatically", value=True)
 
-compare_button = st.button(
-    "⚔️ Compare Players",
-    type="primary"
-)
-
-
-# ==========================================
-# 14. COMPARISON LOGIC
-# ==========================================
-
-if compare_button:
-
-    if player1 == player2:
-        st.warning("Please select two different players.")
-
-    else:
-
-        p1 = df[
-            (df["player"] == player1) &
-            (df["format"] == comparison_format)
-        ]
-
-        p2 = df[
-            (df["player"] == player2) &
-            (df["format"] == comparison_format)
-        ]
-
-        if p1.empty or p2.empty:
-
-            st.warning(
-                "One or both players do not have "
-                "records in this format."
-            )
-
+    raw_df = None
+    try:
+        if uploaded_file is not None:
+            raw_df = load_data(uploaded_file)
+        elif use_sample_data and DATA_PATH.exists():
+            raw_df = load_data(DATA_PATH)
         else:
+            st.info("Please upload your cricket statistics CSV.")
+            st.stop()
+    except Exception as exc:
+        st.error(f"Unable to read CSV file: {exc}")
+        st.stop()
 
-            record1 = p1.iloc[0]
-            record2 = p2.iloc[0]
+    is_valid, err_msg, df = validate_cricket_dataframe(raw_df)
+    if not is_valid:
+        st.error(err_msg)
+        st.stop()
 
-            comparison_data = pd.DataFrame([
-                record1,
-                record2
-            ])
+    # Dataset Status and Preview
+    st.success("Cricket dataset loaded successfully!")
+    if uploaded_file is None:
+        st.caption("Data source: Local project CSV")
 
-            st.subheader(
-                f"{player1} vs {player2}"
-            )
+    st.subheader("📊 Dataset Overview")
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("Total Records", len(df))
+    with col2:
+        st.metric("Total Players", df["player"].nunique())
+    with col3:
+        st.metric("Formats Available", df["format"].nunique())
 
-            st.dataframe(
-                comparison_data[
-                    ["player", "team", "format",
-                     "matches", "runs",
-                     "strike_rate", "wickets", "economy"]
-                ],
-                use_container_width=True,
-                hide_index=True
-            )
+    st.subheader("Cricket Player Records")
+    st.dataframe(df, use_container_width=True, hide_index=True)
+    st.divider()
 
-            # AI comparison
-            comparison_prompt = f"""
+    # Basic Pandas Analysis
+    st.subheader("📈 Basic Cricket Analysis")
+    df["runs_per_match_proxy"] = df["runs"] / df["matches"].replace(0, pd.NA)
+
+    format_choice = st.selectbox("Select Cricket Format", sorted(df["format"].unique()))
+    leaderboard = df[df["format"] == format_choice].sort_values(by="runs", ascending=False)
+
+    st.write(f"### {format_choice} Batting Leaderboard")
+    st.dataframe(
+        leaderboard[
+            ["player", "team", "matches", "runs", "strike_rate", "runs_per_match_proxy"]
+        ],
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.caption(
+        "Runs per match is a simple performance proxy, "
+        "not an official batting average."
+    )
+
+    # Groq API Configuration
+    st.divider()
+    st.header("🤖 AI Cricket Assistant")
+
+    api_key = get_groq_api_key()
+    if not api_key:
+        st.warning("Groq API key not found. Configure your secrets.")
+        st.stop()
+
+    client = Groq(api_key=api_key)
+    st.success("Groq AI connected successfully!")
+
+    # AI Question Input
+    st.subheader("Ask Cricket Questions")
+    user_question = st.text_input(
+        "Enter your cricket statistics question",
+        placeholder="Example: Find the best T20 bowler with economy under 7",
+    )
+    ask_button = st.button("🔍 Analyze Question", type="primary")
+
+    if ask_button:
+        if not user_question.strip():
+            st.warning("Please enter a question.")
+        else:
+            clarification = detect_ambiguous_question(user_question)
+            if clarification:
+                st.info(clarification)
+            else:
+                try:
+                    with st.spinner("Understanding your question..."):
+                        filters = extract_filters(client, user_question)
+
+                    if filters.get("needs_clarification"):
+                        st.info(
+                            filters.get("clarification_message")
+                            or "Please specify a cricket format (T20, ODI, or Test) and metric."
+                        )
+                    else:
+                        display_filters = {
+                            k: v
+                            for k, v in filters.items()
+                            if k not in {"needs_clarification", "clarification_message"}
+                        }
+                        st.subheader("Extracted JSON Filters")
+                        st.json(display_filters)
+
+                        with st.spinner("Filtering cricket records..."):
+                            results = filter_players(df, filters)
+
+                        if results.empty:
+                            st.warning("No matching players found.")
+                        else:
+                            st.subheader("Filtered Player Results")
+                            st.dataframe(results, use_container_width=True, hide_index=True)
+
+                            with st.spinner("Generating AI analysis..."):
+                                answer = generate_answer(client, user_question, display_filters, results)
+
+                            st.subheader("🏏 AI Analysis")
+                            st.write(answer)
+                            st.caption("Data as per uploaded file – synthetic demonstration dataset.")
+                except Exception as exc:
+                    st.error(f"AI analysis failed: {exc}")
+
+    # Player Comparison
+    st.divider()
+    st.header("⚔️ Player Comparison")
+    st.write("Compare the performance of two cricket players in the same format.")
+
+    players = sorted(df["player"].unique())
+    col1, col2 = st.columns(2)
+    with col1:
+        player1 = st.selectbox("Select First Player", players, key="player1")
+    with col2:
+        player2 = st.selectbox(
+            "Select Second Player",
+            players,
+            index=1 if len(players) > 1 else 0,
+            key="player2",
+        )
+
+    comparison_format = st.selectbox(
+        "Select Format",
+        sorted(df["format"].unique()),
+        key="comparison_format",
+    )
+    compare_button = st.button("⚔️ Compare Players", type="primary")
+
+    if compare_button:
+        if player1 == player2:
+            st.warning("Please select two different players.")
+        else:
+            p1 = df[(df["player"] == player1) & (df["format"] == comparison_format)]
+            p2 = df[(df["player"] == player2) & (df["format"] == comparison_format)]
+
+            if p1.empty or p2.empty:
+                st.warning("One or both players do not have records in this format.")
+            else:
+                record1 = p1.iloc[0]
+                record2 = p2.iloc[0]
+                comparison_data = pd.DataFrame([record1, record2])
+
+                st.subheader(f"{player1} vs {player2}")
+                st.dataframe(
+                    comparison_data[REQUIRED_COLUMNS],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                comparison_prompt = f"""
 You are a cricket statistics analyst.
 
 Compare these two players using ONLY the
@@ -603,247 +659,80 @@ Rules:
 
 Provide a structured comparison and conclusion.
 """
+                try:
+                    with st.spinner("Generating player comparison..."):
+                        response = client.chat.completions.create(
+                            model=MODEL,
+                            messages=[{"role": "user", "content": comparison_prompt}],
+                            temperature=0.2,
+                        )
+                        comparison_answer = response.choices[0].message.content
 
-            try:
+                    st.subheader("🤖 AI Comparison")
+                    st.write(comparison_answer)
+                    st.caption("Data as per uploaded file – synthetic demonstration dataset.")
+                except Exception as exc:
+                    st.error(f"Comparison failed: {exc}")
 
-                with st.spinner(
-                    "Generating player comparison..."
-                ):
+    # AI Match Preview Generator
+    st.divider()
+    st.header("🏆 AI Match Preview Generator")
+    st.write("Generate a cricket match preview using statistics from two selected teams.")
 
-                    response = client.chat.completions.create(
-                        model=MODEL,
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": comparison_prompt
-                            }
-                        ],
-                        temperature=0.2
-                    )
+    available_teams = sorted(df["team"].unique())
+    available_formats = sorted(df["format"].unique())
 
-                    comparison_answer = (
-                        response.choices[0]
-                        .message.content
-                    )
-
-                st.subheader("🤖 AI Comparison")
-
-                st.write(comparison_answer)
-
-                st.caption(
-                    "Data as per uploaded file – "
-                    "synthetic demonstration dataset."
-                )
-
-            except Exception as e:
-
-                st.error(
-                    f"Comparison failed: {e}"
-                )
-
-# ==========================================
-# 15. AI MATCH PREVIEW GENERATOR
-# ==========================================
-
-st.divider()
-
-st.header("🏆 AI Match Preview Generator")
-
-st.write(
-    "Generate a cricket match preview using "
-    "statistics from two selected teams."
-)
-
-# Team and format selection
-
-available_teams = sorted(df["team"].unique())
-available_formats = sorted(df["format"].unique())
-
-col1, col2 = st.columns(2)
-
-with col1:
-    team1 = st.selectbox(
-        "Select First Team",
-        available_teams,
-        key="preview_team1"
-    )
-
-with col2:
-    team2 = st.selectbox(
-        "Select Second Team",
-        available_teams,
-        index=1 if len(available_teams) > 1 else 0,
-        key="preview_team2"
-    )
-
-preview_format = st.selectbox(
-    "Select Match Format",
-    available_formats,
-    key="preview_format"
-)
-
-generate_preview = st.button(
-    "🏏 Generate Match Preview",
-    type="primary"
-)
-
-
-# ==========================================
-# 16. TEAM STATISTICS CALCULATION
-# ==========================================
-
-def get_team_summary(data, team, match_format):
-
-    team_data = data[
-        (data["team"] == team) &
-        (data["format"] == match_format)
-    ].copy()
-
-    if team_data.empty:
-        return None
-
-    # Calculate team-level summaries from player records
-
-    summary = {
-        "team": team,
-        "format": match_format,
-        "players_available": int(len(team_data)),
-        "total_player_runs": int(team_data["runs"].sum()),
-        "total_player_wickets": int(team_data["wickets"].sum()),
-        "average_player_strike_rate": round(
-            team_data["strike_rate"].mean(), 2
-        ),
-        "average_player_economy": round(
-            team_data["economy"].mean(), 2
-        )
-    }
-
-    # Top batting performer in the dataset
-    top_batter = team_data.loc[
-        team_data["runs"].idxmax()
-    ]
-
-    summary["top_batter"] = {
-        "player": top_batter["player"],
-        "runs": int(top_batter["runs"]),
-        "strike_rate": float(top_batter["strike_rate"])
-    }
-
-    # Top wicket-taker in the dataset
-    bowling_data = team_data[
-        team_data["wickets"] > 0
-    ]
-
-    if not bowling_data.empty:
-
-        top_bowler = bowling_data.loc[
-            bowling_data["wickets"].idxmax()
-        ]
-
-        summary["top_bowler"] = {
-            "player": top_bowler["player"],
-            "wickets": int(top_bowler["wickets"]),
-            "economy": float(top_bowler["economy"])
-        }
-
-    else:
-        summary["top_bowler"] = None
-
-    return summary
-
-
-# ==========================================
-# 17. GENERATE MATCH PREVIEW
-# ==========================================
-
-if generate_preview:
-
-    if team1 == team2:
-
-        st.warning(
-            "Please select two different teams."
+    col1, col2 = st.columns(2)
+    with col1:
+        team1 = st.selectbox("Select First Team", available_teams, key="preview_team1")
+    with col2:
+        team2 = st.selectbox(
+            "Select Second Team",
+            available_teams,
+            index=1 if len(available_teams) > 1 else 0,
+            key="preview_team2",
         )
 
-    else:
+    preview_format = st.selectbox("Select Match Format", available_formats, key="preview_format")
+    generate_preview = st.button("🏏 Generate Match Preview", type="primary")
 
-        summary1 = get_team_summary(
-            df, team1, preview_format
-        )
-
-        summary2 = get_team_summary(
-            df, team2, preview_format
-        )
-
-        if summary1 is None or summary2 is None:
-
-            st.warning(
-                "Insufficient records for one or both teams "
-                "in the selected format."
-            )
-
+    if generate_preview:
+        if team1 == team2:
+            st.warning("Please select two different teams.")
         else:
+            summary1 = get_team_summary(df, team1, preview_format)
+            summary2 = get_team_summary(df, team2, preview_format)
 
-            st.subheader(
-                f"{team1} vs {team2} – {preview_format}"
-            )
+            if summary1 is None or summary2 is None:
+                st.warning("Insufficient records for one or both teams in the selected format.")
+            else:
+                st.subheader(f"{team1} vs {team2} – {preview_format}")
+                col1, col2 = st.columns(2)
+                with col1:
+                    st.markdown(f"### {team1}")
+                    st.metric("Player Runs (Combined)", summary1["total_player_runs"])
+                    st.metric("Player Wickets (Combined)", summary1["total_player_wickets"])
+                    st.write("Top Batter:", summary1["top_batter"]["player"])
+                    st.write(
+                        "Top Bowler:",
+                        summary1["top_bowler"]["player"]
+                        if summary1["top_bowler"]
+                        else "Not available",
+                    )
 
-            # Display team summaries
+                with col2:
+                    st.markdown(f"### {team2}")
+                    st.metric("Player Runs (Combined)", summary2["total_player_runs"])
+                    st.metric("Player Wickets (Combined)", summary2["total_player_wickets"])
+                    st.write("Top Batter:", summary2["top_batter"]["player"])
+                    st.write(
+                        "Top Bowler:",
+                        summary2["top_bowler"]["player"]
+                        if summary2["top_bowler"]
+                        else "Not available",
+                    )
 
-            col1, col2 = st.columns(2)
-
-            with col1:
-                st.markdown(f"### {team1}")
-
-                st.metric(
-                    "Player Runs (Combined)",
-                    summary1["total_player_runs"]
-                )
-
-                st.metric(
-                    "Player Wickets (Combined)",
-                    summary1["total_player_wickets"]
-                )
-
-                st.write(
-                    "Top Batter:",
-                    summary1["top_batter"]["player"]
-                )
-
-                st.write(
-                    "Top Bowler:",
-                    summary1["top_bowler"]["player"]
-                    if summary1["top_bowler"]
-                    else "Not available"
-                )
-
-            with col2:
-                st.markdown(f"### {team2}")
-
-                st.metric(
-                    "Player Runs (Combined)",
-                    summary2["total_player_runs"]
-                )
-
-                st.metric(
-                    "Player Wickets (Combined)",
-                    summary2["total_player_wickets"]
-                )
-
-                st.write(
-                    "Top Batter:",
-                    summary2["top_batter"]["player"]
-                )
-
-                st.write(
-                    "Top Bowler:",
-                    summary2["top_bowler"]["player"]
-                    if summary2["top_bowler"]
-                    else "Not available"
-                )
-
-            # AI prompt using only calculated dataset summaries
-
-            preview_prompt = f"""
+                preview_prompt = f"""
 You are a professional cricket match preview analyst.
 
 Generate a match preview for:
@@ -868,174 +757,90 @@ Rules:
 
 Write a clear and professional match preview.
 """
+                try:
+                    with st.spinner("Generating AI match preview..."):
+                        response = client.chat.completions.create(
+                            model=MODEL,
+                            messages=[{"role": "user", "content": preview_prompt}],
+                            temperature=0.2,
+                        )
+                        preview = response.choices[0].message.content
 
-            try:
+                    st.subheader("📝 AI Match Preview")
+                    st.write(preview)
+                    st.caption("Data as per uploaded file – synthetic demonstration dataset.")
+                except Exception as exc:
+                    st.error(f"Match preview generation failed: {exc}")
 
-                with st.spinner(
-                    "Generating AI match preview..."
-                ):
+    # Player Performance Visualizations
+    st.divider()
+    st.header("📊 Cricket Performance Dashboard")
 
-                    response = client.chat.completions.create(
-                        model=MODEL,
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": preview_prompt
-                            }
-                        ],
-                        temperature=0.2
-                    )
+    chart_format = st.selectbox(
+        "Choose format for performance charts",
+        sorted(df["format"].unique()),
+        key="chart_format",
+    )
+    chart_metric = st.selectbox(
+        "Choose performance metric",
+        ["runs", "wickets", "strike_rate", "economy"],
+        key="chart_metric",
+    )
 
-                    preview = (
-                        response.choices[0]
-                        .message.content
-                    )
+    chart_data = df[df["format"] == chart_format].copy()
+    ascending_order = chart_metric == "economy"
+    chart_data = chart_data.sort_values(by=chart_metric, ascending=ascending_order).head(10)
 
-                st.subheader("📝 AI Match Preview")
+    st.subheader(f"Top 10 Players by {chart_metric.replace('_', ' ').title()}")
+    st.bar_chart(chart_data.set_index("player")[[chart_metric]], horizontal=True)
+    st.dataframe(
+        chart_data[["player", "team", "matches", "runs", "strike_rate", "wickets", "economy"]],
+        use_container_width=True,
+        hide_index=True,
+    )
 
-                st.write(preview)
+    # Two-Player Comparison Chart
+    st.divider()
+    st.subheader("⚔️ Visual Player Comparison")
 
-                st.caption(
-                    "Data as per uploaded file – "
-                    "synthetic demonstration dataset."
-                )
+    chart_player1 = st.selectbox("First player", sorted(df["player"].unique()), key="chart_player1")
+    chart_player2 = st.selectbox(
+        "Second player",
+        sorted(df["player"].unique()),
+        index=1 if df["player"].nunique() > 1 else 0,
+        key="chart_player2",
+    )
+    chart_compare_format = st.selectbox(
+        "Comparison format",
+        sorted(df["format"].unique()),
+        key="chart_compare_format",
+    )
 
-            except Exception as e:
-
-                st.error(
-                    f"Match preview generation failed: {e}"
-                )
-
-# ==========================================
-# 18. PLAYER PERFORMANCE VISUALIZATIONS
-# ==========================================
-
-st.divider()
-
-st.header("📊 Cricket Performance Dashboard")
-
-chart_format = st.selectbox(
-    "Choose format for performance charts",
-    sorted(df["format"].unique()),
-    key="chart_format"
-)
-
-chart_metric = st.selectbox(
-    "Choose performance metric",
-    ["runs", "wickets", "strike_rate", "economy"],
-    key="chart_metric"
-)
-
-chart_data = df[
-    df["format"] == chart_format
-].copy()
-
-# For economy, lower values rank higher
-ascending_order = chart_metric == "economy"
-
-chart_data = chart_data.sort_values(
-    by=chart_metric,
-    ascending=ascending_order
-).head(10)
-
-st.subheader(
-    f"Top 10 Players by {chart_metric.replace('_', ' ').title()}"
-)
-
-st.bar_chart(
-    chart_data.set_index("player")[[chart_metric]],
-    horizontal=True
-)
-
-st.dataframe(
-    chart_data[
-        ["player", "team", "matches",
-         "runs", "strike_rate", "wickets", "economy"]
-    ],
-    use_container_width=True,
-    hide_index=True
-)
-
-
-# ==========================================
-# 19. TWO-PLAYER COMPARISON CHART
-# ==========================================
-
-st.divider()
-
-st.subheader("⚔️ Visual Player Comparison")
-
-chart_player1 = st.selectbox(
-    "First player",
-    sorted(df["player"].unique()),
-    key="chart_player1"
-)
-
-chart_player2 = st.selectbox(
-    "Second player",
-    sorted(df["player"].unique()),
-    index=1 if df["player"].nunique() > 1 else 0,
-    key="chart_player2"
-)
-
-chart_compare_format = st.selectbox(
-    "Comparison format",
-    sorted(df["format"].unique()),
-    key="chart_compare_format"
-)
-
-if chart_player1 == chart_player2:
-
-    st.warning("Select two different players.")
-
-else:
-
-    comparison_chart_data = df[
-        (df["player"].isin([
-            chart_player1,
-            chart_player2
-        ])) &
-        (df["format"] == chart_compare_format)
-    ].copy()
-
-    if len(comparison_chart_data) == 2:
-
-        comparison_chart_data = (
-            comparison_chart_data.set_index("player")
-        )
-
-        st.write("### Runs Comparison")
-
-        st.bar_chart(
-            comparison_chart_data[["runs"]],
-            horizontal=True
-        )
-
-        st.write("### Wickets Comparison")
-
-        st.bar_chart(
-            comparison_chart_data[["wickets"]],
-            horizontal=True
-        )
-
-        st.write("### Strike Rate Comparison")
-
-        st.bar_chart(
-            comparison_chart_data[["strike_rate"]],
-            horizontal=True
-        )
-
-        st.write("### Economy Comparison")
-
-        st.bar_chart(
-            comparison_chart_data[["economy"]],
-            horizontal=True
-        )
-
+    if chart_player1 == chart_player2:
+        st.warning("Select two different players.")
     else:
+        comparison_chart_data = df[
+            df["player"].isin([chart_player1, chart_player2])
+            & (df["format"] == chart_compare_format)
+        ].copy()
 
-        st.warning(
-            "One or both players do not have records "
-            "in this format."
-        )
+        if len(comparison_chart_data) == 2:
+            comparison_chart_data = comparison_chart_data.set_index("player")
 
+            st.write("### Runs Comparison")
+            st.bar_chart(comparison_chart_data[["runs"]], horizontal=True)
+
+            st.write("### Wickets Comparison")
+            st.bar_chart(comparison_chart_data[["wickets"]], horizontal=True)
+
+            st.write("### Strike Rate Comparison")
+            st.bar_chart(comparison_chart_data[["strike_rate"]], horizontal=True)
+
+            st.write("### Economy Comparison")
+            st.bar_chart(comparison_chart_data[["economy"]], horizontal=True)
+        else:
+            st.warning("One or both players do not have records in this format.")
+
+
+if __name__ == "__main__":
+    main()
